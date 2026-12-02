@@ -1,0 +1,1793 @@
+#!/usr/bin/env python3
+"""geybix - collect suspect metadata from a file.
+
+Static, read-only triage: the file is never executed, only parsed. It pulls
+out filesystem metadata, hashes, embedded document/image/executable metadata
+and network or identity indicators, then flags whatever looks suspicious.
+
+Exit status: 0 = nothing above LOW, 1 = MEDIUM/HIGH finding, 2 = error.
+"""
+import argparse
+import collections
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import stat
+import struct
+import subprocess
+import shutil
+import sys
+import textwrap
+import zipfile
+import zlib
+from urllib.parse import urlsplit
+
+try:
+    import grp
+    import pwd
+except ImportError:  # non-Unix
+    grp = pwd = None
+
+VERSION = "1.0.0"
+HIGH, MEDIUM, LOW, INFO = "HIGH", "MEDIUM", "LOW", "INFO"
+SEV_ORDER = {HIGH: 0, MEDIUM: 1, LOW: 2, INFO: 3}
+SEV_SCORE = {HIGH: 40, MEDIUM: 15, LOW: 4, INFO: 0}
+UTC = dt.timezone.utc
+PARSE_ERRORS = (struct.error, IndexError, ValueError, KeyError, zlib.error, OverflowError)
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+def clean(value, limit=300):
+    """Make file-controlled text safe to print (no escapes, bidi, newlines)."""
+    s = value if isinstance(value, str) else str(value)
+    out = []
+    for ch in s[: limit + 1]:
+        if ch.isprintable():
+            out.append(ch)
+        elif ord(ch) < 256:
+            out.append("\\x%02x" % ord(ch))
+        else:
+            out.append("\\u%04x" % ord(ch))
+    s = "".join(out)
+    return s if len(s) <= limit else s[:limit] + "..."
+
+
+def btext(b, limit=300):
+    return clean(b.decode("utf-8", "replace"), limit)
+
+
+def entropy(b):
+    if not b:
+        return 0.0
+    if len(b) > 4 << 20:  # sample large inputs: 64 evenly spaced 64 KiB windows
+        step = len(b) // 64
+        b = b"".join(b[i * step: i * step + 65536] for i in range(64))
+    n = len(b)
+    return -sum(c / n * math.log2(c / n) for c in collections.Counter(b).values())
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def fmt_ts(epoch):
+    try:
+        return dt.datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        return f"invalid ({epoch})"
+
+
+def filetime(ft):
+    if not ft:
+        return None
+    try:
+        return dt.datetime(1601, 1, 1) + dt.timedelta(microseconds=ft // 10)
+    except OverflowError:
+        return None
+
+
+def parse_date(s):
+    """Parse PDF (D:2024...), EXIF (2024:01:02 ...) and ISO dates; tz ignored."""
+    m = re.match(r"\s*(?:D:)?(\d{4})[:\-]?(\d{2})[:\-]?(\d{2})(?:[T ]?(\d{2}):?(\d{2})(?::?(\d{2}))?)?", str(s))
+    if not m:
+        return None
+    try:
+        return dt.datetime(*(int(g) if g else 0 for g in m.groups()))
+    except ValueError:
+        return None
+
+
+class Report:
+    def __init__(self, path):
+        self.path = path
+        self.type_code = "?"
+        self.type_desc = ""
+        self.sections = {}
+        self.findings = []
+        self.iocs = {}
+        self.extra = []       # decompressed blobs to include in string scans
+        self.dates = []       # (label, datetime, is_modification)
+        self.complete = True  # whole file loaded for analysis
+        self._seen = set()
+
+    def add(self, section, key, value):
+        if value is None or value == "" or value == []:
+            return
+        if isinstance(value, (list, tuple)):
+            value = [clean(v) for v in value]
+        elif not isinstance(value, (int, float)):
+            value = clean(value)
+        self.sections.setdefault(section, []).append((key, value))
+
+    def flag(self, sev, cat, msg):
+        key = (sev, cat, msg)
+        if key not in self._seen:
+            self._seen.add(key)
+            self.findings.append({"severity": sev, "category": cat, "message": clean(msg, 600)})
+
+    def date(self, label, value, modification=False):
+        d = value if isinstance(value, dt.datetime) else parse_date(value)
+        if d:
+            self.dates.append((label, d, modification))
+
+    @property
+    def score(self):
+        return min(100, sum(SEV_SCORE[f["severity"]] for f in self.findings))
+
+    @property
+    def verdict(self):
+        s = self.score
+        if s >= 60:
+            return "HIGHLY SUSPICIOUS"
+        if s >= 25:
+            return "SUSPICIOUS"
+        if s >= 4:
+            return "MINOR ANOMALIES"
+        return "NOTHING SUSPICIOUS FOUND"
+
+    def to_dict(self):
+        sections = {}
+        for name, rows in self.sections.items():
+            d = {}
+            for k, v in rows:
+                kk, i = k, 2
+                while kk in d:
+                    kk, i = f"{k} ({i})", i + 1
+                d[kk] = v
+            sections[name] = d
+        return {
+            "file": self.path, "type": self.type_desc, "type_code": self.type_code,
+            "verdict": self.verdict, "score": self.score,
+            "findings": sorted(self.findings, key=lambda f: SEV_ORDER[f["severity"]]),
+            "metadata": sections, "indicators": self.iocs,
+        }
+
+
+# --------------------------------------------------------------------------
+# type detection
+# --------------------------------------------------------------------------
+EXT = {k: set(v.split()) for k, v in {
+    "PDF": "pdf ai", "JPEG": "jpg jpeg jpe jfif", "PNG": "png", "GIF": "gif", "BMP": "bmp dib",
+    "TIFF": "tif tiff dng nef cr2 arw", "WEBP": "webp", "RIFF": "wav avi ani",
+    "PE": "exe dll sys scr cpl ocx efi mui drv com pyd node ax acm", "MZ": "exe com",
+    "ELF": "so elf bin o ko out axf", "MACHO": "dylib bundle o", "JAVACLASS": "class",
+    "ZIP": "zip epub xpi crx whl nupkg ipa kmz vsix cbz aar egg usdz 3mf",
+    "OOXML": "docx docm dotx dotm xlsx xlsm xltx xltm xlam pptx pptm ppsx ppsm potx potm vsdx",
+    "ODF": "odt ods odp odg ott ots otp", "JAR": "jar war ear", "APK": "apk",
+    "OLE": "doc dot xls xlt xla ppt pps pot msi msp msg vsd pub mpp db",
+    "RTF": "rtf doc", "RAR": "rar", "7Z": "7z", "GZIP": "gz tgz svgz", "BZIP2": "bz2 tbz2",
+    "XZ": "xz txz", "ZSTD": "zst", "TAR": "tar", "LNK": "lnk", "SQLITE": "sqlite sqlite3 db",
+    "MP4": "mp4 m4a m4v mov heic heif avif 3gp", "MP3": "mp3", "OGG": "ogg oga ogv opus",
+    "FLAC": "flac", "MKV": "mkv webm mka", "ISO": "iso img",
+}.items()}
+BINARY_EXT = set().union(*EXT.values())
+EXEC_TYPES = {"PE", "MZ", "ELF", "MACHO", "LNK", "SCRIPT"}
+LURE_EXT = set("pdf doc docx xls xlsx ppt pptx rtf txt csv jpg jpeg png gif bmp tif tiff webp mp3 mp4 "
+               "avi mov wav zip odt ods".split())
+DANGEROUS_EXT = set("exe dll scr com pif cpl msi bat cmd ps1 vbs vbe js jse wsf wsh hta lnk iso img "
+                    "vhd vhdx chm reg sct url jar elf".split())
+
+MAGIC = [
+    (0, b"\xff\xd8\xff", "JPEG", "JPEG image"),
+    (0, b"\x89PNG\r\n\x1a\n", "PNG", "PNG image"),
+    (0, b"GIF87a", "GIF", "GIF image"), (0, b"GIF89a", "GIF", "GIF image"),
+    (0, b"II*\x00", "TIFF", "TIFF image"), (0, b"MM\x00*", "TIFF", "TIFF image"),
+    (0, b"\x7fELF", "ELF", "ELF binary"),
+    (0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "OLE", "OLE2 compound document (legacy Office/MSI)"),
+    (0, b"{\\rt", "RTF", "Rich Text Format document"),
+    (0, b"Rar!\x1a\x07", "RAR", "RAR archive"), (0, b"7z\xbc\xaf\x27\x1c", "7Z", "7-Zip archive"),
+    (0, b"\x1f\x8b", "GZIP", "gzip compressed data"), (0, b"BZh", "BZIP2", "bzip2 compressed data"),
+    (0, b"\xfd7zXZ\x00", "XZ", "XZ compressed data"), (0, b"\x28\xb5\x2f\xfd", "ZSTD", "Zstandard data"),
+    (0, b"L\x00\x00\x00\x01\x14\x02\x00", "LNK", "Windows shortcut (LNK)"),
+    (0, b"SQLite format 3\x00", "SQLITE", "SQLite database"),
+    (0, b"ID3", "MP3", "MP3 audio"), (0, b"OggS", "OGG", "Ogg media"), (0, b"fLaC", "FLAC", "FLAC audio"),
+    (0, b"\x1aE\xdf\xa3", "MKV", "Matroska/WebM media"),
+    (0, b"\xfe\xed\xfa\xce", "MACHO", "Mach-O binary"), (0, b"\xfe\xed\xfa\xcf", "MACHO", "Mach-O binary"),
+    (0, b"\xce\xfa\xed\xfe", "MACHO", "Mach-O binary"), (0, b"\xcf\xfa\xed\xfe", "MACHO", "Mach-O binary"),
+    (4, b"ftyp", "MP4", "ISO media (MP4/MOV/HEIC)"),
+    (257, b"ustar", "TAR", "tar archive"), (0x8001, b"CD001", "ISO", "ISO 9660 disk image"),
+]
+
+
+def detect_type(data):
+    if not data:
+        return "EMPTY", "empty file"
+    for off, sig, code, desc in MAGIC:
+        if data[off: off + len(sig)] == sig:
+            return code, desc
+    if data[:2] == b"MZ":
+        try:
+            lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+            if data[lfanew: lfanew + 4] == b"PE\x00\x00":
+                return "PE", "Windows PE executable"
+        except struct.error:
+            pass
+        return "MZ", "DOS MZ executable"
+    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+        return "ZIP", "ZIP archive"
+    if b"%PDF-" in data[:1024]:
+        return "PDF", "PDF document"
+    if data[:4] == b"RIFF" and len(data) >= 12:
+        return ("WEBP", "WebP image") if data[8:12] == b"WEBP" else ("RIFF", "RIFF media (WAV/AVI)")
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        return "JAVACLASS", "Java class / Mach-O universal binary"
+    if data[:2] == b"BM" and len(data) > 14 and struct.unpack_from("<I", data, 2)[0] == len(data):
+        return "BMP", "BMP image"
+    head = data[:4096]
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return "TEXT", "UTF-16 text"
+    if b"\x00" not in head:
+        printable = sum(1 for c in head if c >= 32 or c in (9, 10, 13))
+        if printable >= 0.9 * len(head):
+            low = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+            if low.startswith(b"#!"):
+                return "SCRIPT", "script (" + btext(head[: head.find(b"\n")][:80].strip()) + ")"
+            if low.startswith(b"<svg") or (low.startswith(b"<?xml") and b"<svg" in low):
+                return "SVG", "SVG image"
+            if low.startswith((b"<!doctype html", b"<html")) or b"<html" in low[:1024]:
+                return "HTML", "HTML document"
+            if low.startswith(b"<?xml"):
+                return "XML", "XML document"
+            return "TEXT", "text"
+    return "DATA", "unknown binary data"
+
+
+def refine_zip(path, rep):
+    """Return an open ZipFile (or None) and refine the ZIP subtype."""
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
+        rep.flag(LOW, "zip", "ZIP signature present but archive structure is unreadable (corrupt or tampered)")
+        return None
+    names = set(zf.namelist())
+    if "[Content_Types].xml" in names:
+        kind = "Word" if any(n.startswith("word/") for n in names) else \
+            "Excel" if any(n.startswith("xl/") for n in names) else \
+            "PowerPoint" if any(n.startswith("ppt/") for n in names) else "Office"
+        rep.type_code, rep.type_desc = "OOXML", f"Office Open XML document ({kind})"
+    elif "mimetype" in names and "META-INF/manifest.xml" in names:
+        rep.type_code, rep.type_desc = "ODF", "OpenDocument file"
+    elif "AndroidManifest.xml" in names:
+        rep.type_code, rep.type_desc = "APK", "Android package (APK)"
+    elif "META-INF/MANIFEST.MF" in names:
+        rep.type_code, rep.type_desc = "JAR", "Java archive (JAR)"
+    return zf
+
+
+def check_extension(rep, name):
+    ext = name.rsplit(".", 1)[1].lower() if "." in name.strip(".") else ""
+    code = rep.type_code
+    if code in ("EMPTY", "?"):
+        return
+    expected = EXT.get(code)
+    if expected is not None:
+        if ext in BINARY_EXT and ext not in expected:
+            sev = HIGH if code in EXEC_TYPES and ext in LURE_EXT else MEDIUM
+            rep.flag(sev, "type", f"extension .{ext} does not match content: file is really a {rep.type_desc}")
+        elif code in ("PE", "MZ") and ext not in expected:
+            rep.flag(LOW, "type", f"Windows executable without an executable extension (.{ext or 'none'})")
+    elif ext in BINARY_EXT:
+        if code == "SCRIPT":
+            rep.flag(HIGH if ext in LURE_EXT else MEDIUM, "type",
+                     f"extension .{ext} hides an executable script ({rep.type_desc})")
+        elif code == "HTML":
+            rep.flag(MEDIUM, "type", f"extension .{ext} but content is HTML (common phishing disguise)")
+        elif code == "DATA":
+            rep.flag(LOW, "type", f"content has no .{ext} signature (corrupt, encrypted or disguised)")
+        else:
+            rep.flag(LOW, "type", f"extension .{ext} but content is {rep.type_desc}")
+
+
+# --------------------------------------------------------------------------
+# filesystem + filename
+# --------------------------------------------------------------------------
+def analyze_name(rep, name):
+    if re.search("[‪-‮⁦-⁩]", name):
+        rep.flag(HIGH, "filename", "filename contains bidirectional override characters (RTLO extension spoofing)")
+    if re.search("[​-‏﻿­]", name):
+        rep.flag(MEDIUM, "filename", "filename contains zero-width/invisible characters")
+    low = name.lower()
+    m = re.search(r"\.([a-z0-9]{2,4})\.([a-z0-9]{2,5})$", low)
+    if m and m.group(1) in LURE_EXT and m.group(2) in DANGEROUS_EXT | {"sh", "html", "htm", "svg"}:
+        rep.flag(HIGH, "filename", f"double extension .{m.group(1)}.{m.group(2)} (lure name hiding an active file type)")
+    if re.search(r"\s{4,}\.\w+$", name):
+        rep.flag(HIGH, "filename", "long run of spaces before the extension (hides the real extension)")
+    if name != name.rstrip(". "):
+        rep.flag(LOW, "filename", "filename ends with a dot or space")
+
+
+def birth_time(path, st):
+    b = getattr(st, "st_birthtime", None)
+    if b:
+        return b
+    try:
+        out = subprocess.run(["stat", "-c", "%W", "--", path], capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip()) or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def analyze_fs(rep, path, st, now):
+    S = "Filesystem"
+    rep.add(S, "Path", os.path.abspath(path))
+    if os.path.islink(path):
+        rep.add(S, "Symlink to", os.path.realpath(path))
+        rep.flag(INFO, "filesystem", "path is a symbolic link; the link target was analysed")
+    rep.add(S, "Size", f"{st.st_size} bytes ({human(st.st_size)})")
+    mode = st.st_mode
+    rep.add(S, "Mode", f"{stat.filemode(mode)} ({stat.S_IMODE(mode):04o})")
+    owner, group = str(st.st_uid), str(st.st_gid)
+    try:
+        owner = f"{pwd.getpwuid(st.st_uid).pw_name} ({st.st_uid})"
+        group = f"{grp.getgrgid(st.st_gid).gr_name} ({st.st_gid})"
+    except (KeyError, AttributeError):
+        owner += " (no such user)"
+        if pwd:
+            rep.flag(LOW, "filesystem", f"owner uid {st.st_uid} does not exist on this system (file came from elsewhere)")
+    rep.add(S, "Owner", owner)
+    rep.add(S, "Group", group)
+    born = birth_time(path, st)
+    rep.add(S, "Modified", fmt_ts(st.st_mtime))
+    rep.add(S, "Accessed", fmt_ts(st.st_atime))
+    rep.add(S, "Inode changed", fmt_ts(st.st_ctime))
+    if born:
+        rep.add(S, "Created (birth)", fmt_ts(born))
+    if st.st_nlink > 1:
+        rep.add(S, "Hard links", st.st_nlink)
+
+    if mode & (stat.S_ISUID | stat.S_ISGID):
+        which = "setuid" if mode & stat.S_ISUID else "setgid"
+        rep.flag(HIGH if st.st_uid == 0 and mode & stat.S_IWOTH else MEDIUM, "filesystem",
+                 f"{which} bit is set (runs with the owner's privileges)")
+    if mode & stat.S_IWOTH:
+        rep.flag(LOW, "filesystem", "file is world-writable")
+    if st.st_mtime > now + 86400:
+        rep.flag(MEDIUM, "timestamps", f"modification time is in the future ({fmt_ts(st.st_mtime)})")
+    elif st.st_mtime < 631152000:  # before 1990
+        rep.flag(MEDIUM, "timestamps", f"modification time is implausibly old ({fmt_ts(st.st_mtime)}) - zeroed or forged")
+    elif st.st_mtime > st.st_ctime + 2:
+        rep.flag(LOW, "timestamps", "modification time is later than inode change time (timestamp set by hand)")
+    if st.st_mtime_ns % 10**9 == 0:
+        rep.add(S, "Note", "mtime has no sub-second part (set by a tool: archive extract, download, touch)")
+    if born and born > st.st_mtime + 60:
+        rep.add(S, "Note ", "created here after its last modification (copied, downloaded or extracted)")
+
+    try:
+        for attr in os.listxattr(path):
+            try:
+                val = btext(os.getxattr(path, attr), 200)
+            except OSError:
+                val = "<unreadable>"
+            rep.add("Extended attributes", attr, val)
+            if attr in ("user.xdg.origin.url", "user.xdg.referrer.url"):
+                rep.flag(INFO, "origin", f"download origin recorded ({attr}): {val}")
+            elif attr == "security.capability":
+                rep.flag(MEDIUM, "filesystem", "file carries Linux capabilities (security.capability xattr)")
+    except (OSError, AttributeError):
+        pass
+
+
+# --------------------------------------------------------------------------
+# EXIF / TIFF
+# --------------------------------------------------------------------------
+TIFF_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+IFD0_TAGS = {0x010E: "Description", 0x010F: "Camera make", 0x0110: "Camera model", 0x0131: "Software",
+             0x0132: "Modify date", 0x013B: "Artist", 0x013C: "Host computer", 0x8298: "Copyright",
+             0x9C9B: "XP title", 0x9C9C: "XP comment", 0x9C9D: "XP author"}
+EXIF_TAGS = {0x9003: "Date taken", 0x9004: "Date digitized", 0x9286: "User comment", 0xA420: "Image unique ID",
+             0xA430: "Camera owner", 0xA431: "Body serial number", 0xA434: "Lens model",
+             0xA435: "Lens serial number"}
+EDITORS = re.compile(r"photoshop|gimp|lightroom|affinity|paint\.net|pixelmator|snapseed|picsart|facetune|"
+                     r"corel|inkscape|imagemagick|stable diffusion|midjourney|dall", re.I)
+
+
+def read_ifd(buf, e, off, seen):
+    res = {}
+    if off in seen or off + 2 > len(buf):
+        return res
+    seen.add(off)
+    count = struct.unpack_from(e + "H", buf, off)[0]
+    for i in range(min(count, 512)):
+        p = off + 2 + 12 * i
+        if p + 12 > len(buf):
+            break
+        tag, typ, cnt = struct.unpack_from(e + "HHI", buf, p)
+        size = TIFF_SIZES.get(typ)
+        if not size:
+            continue
+        total = size * cnt
+        voff = p + 8 if total <= 4 else struct.unpack_from(e + "I", buf, p + 8)[0]
+        if total > 65536 or voff + total > len(buf):
+            continue
+        raw = buf[voff: voff + total]
+        if typ == 2:
+            val = raw.split(b"\x00")[0].decode("utf-8", "replace").strip()
+        elif typ in (1, 6, 7):
+            val = raw
+        elif typ in (5, 10):
+            f = e + ("II" if typ == 5 else "ii")
+            val = [struct.unpack_from(f, raw, 8 * k) for k in range(cnt)]
+        else:
+            f = e + {3: "H", 4: "I", 8: "h", 9: "i", 11: "f", 12: "d"}[typ]
+            val = [struct.unpack_from(f, raw, size * k)[0] for k in range(cnt)]
+            val = val[0] if cnt == 1 else val
+        res[tag] = val
+    return res
+
+
+def gps_coord(vals, ref):
+    try:
+        d, m, s = (n / dn if dn else 0.0 for n, dn in vals[:3])
+    except (TypeError, ValueError):
+        return None
+    v = d + m / 60 + s / 3600
+    return -v if str(ref).upper()[:1] in ("S", "W") else v
+
+
+def report_exif(rep, buf, S):
+    e = {b"II": "<", b"MM": ">"}.get(buf[:2])
+    if not e or len(buf) < 8:
+        return
+    seen = set()
+    ifd0 = read_ifd(buf, e, struct.unpack_from(e + "I", buf, 4)[0], seen)
+    for tag, label in IFD0_TAGS.items():
+        v = ifd0.get(tag)
+        if isinstance(v, bytes):
+            v = v.decode("utf-16-le", "replace").rstrip("\x00")
+        if v:
+            rep.add(S, label, v)
+    sub = read_ifd(buf, e, ifd0[0x8769], seen) if isinstance(ifd0.get(0x8769), int) else {}
+    for tag, label in EXIF_TAGS.items():
+        v = sub.get(tag)
+        if isinstance(v, bytes):
+            v = v[8:].replace(b"\x00", b"").decode("utf-8", "replace").strip()
+        if v:
+            rep.add(S, label, v)
+
+    soft = str(ifd0.get(0x0131, ""))
+    if EDITORS.search(soft):
+        rep.flag(LOW, "image", f"image was processed by editing/generation software: {soft}")
+    serials = [l for t, l in ((0xA431, "body serial"), (0xA435, "lens serial"), (0xA430, "owner name")) if sub.get(t)]
+    if serials:
+        rep.flag(LOW, "privacy", "EXIF identifies the specific device/owner (" + ", ".join(serials) + ")")
+    if ifd0.get(0x013C):
+        rep.flag(LOW, "privacy", f"EXIF records the host computer: {ifd0[0x013C]}")
+    taken, modified = sub.get(0x9003), ifd0.get(0x0132)
+    rep.date("EXIF date taken", taken)
+    rep.date("EXIF modify date", modified, True)
+    if taken and modified and str(taken) != str(modified):
+        rep.flag(LOW, "image", f"EXIF modify date ({modified}) differs from capture date ({taken}): edited after capture")
+
+    gps = read_ifd(buf, e, ifd0[0x8825], seen) if isinstance(ifd0.get(0x8825), int) else {}
+    if gps.get(2) and gps.get(4):
+        lat, lon = gps_coord(gps[2], gps.get(1, "N")), gps_coord(gps[4], gps.get(3, "E"))
+        if lat is not None and lon is not None and (lat or lon):
+            pos = f"{lat:.6f}, {lon:.6f}"
+            rep.add(S, "GPS position", pos)
+            rep.add(S, "GPS map", f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}")
+            if gps.get(6):
+                n, d = gps[6][0]
+                rep.add(S, "GPS altitude", f"{n / d if d else 0:.1f} m")
+            if gps.get(0x1D):
+                rep.add(S, "GPS date", gps[0x1D])
+            rep.flag(MEDIUM, "privacy", f"GPS coordinates embedded in image: {pos}")
+
+
+def describe_blob(b):
+    return detect_type(b)[1]
+
+
+def analyze_jpeg(rep, data):
+    S = "JPEG metadata"
+    i, n, eoi = 2, len(data), None
+    while i + 2 <= n:
+        if data[i] != 0xFF:
+            break
+        m = data[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m == 0xD9:
+            eoi = i + 2
+            break
+        if m == 0x01 or 0xD0 <= m <= 0xD8:
+            i += 2
+            continue
+        if i + 4 > n:
+            break
+        ln = struct.unpack_from(">H", data, i + 2)[0]
+        if ln < 2:
+            break
+        seg = data[i + 4: i + 2 + ln]
+        if m == 0xE1 and seg[:6] == b"Exif\x00\x00":
+            report_exif(rep, seg[6:], S)
+        elif m == 0xFE:
+            rep.add(S, "Comment", btext(seg, 200))
+        elif m == 0xED and b"8BIM" in seg[:32]:
+            rep.add(S, "Photoshop/IPTC block", f"{len(seg)} bytes")
+        i += 2 + ln
+        if m == 0xDA:  # entropy-coded data: skip to the next real marker
+            j = i
+            while True:
+                j = data.find(b"\xff", j)
+                if j < 0 or j + 1 >= n:
+                    j = -1
+                    break
+                c = data[j + 1]
+                if c == 0 or 0xD0 <= c <= 0xD7:
+                    j += 2
+                elif c == 0xFF:
+                    j += 1
+                else:
+                    break
+            if j < 0:
+                break
+            i = j
+    if not rep.complete:
+        return
+    if eoi is None:
+        rep.flag(LOW, "image", "JPEG has no end-of-image marker (truncated or malformed)")
+        return
+    tail = data[eoi:].strip(b"\x00\r\n \xff")
+    if len(tail) > 16:
+        if tail[:3] == b"\xff\xd8\xff":
+            rep.add(S, "Trailing data", f"{len(tail)} bytes of extra JPEG image(s) (preview / multi-picture / motion photo)")
+        else:
+            rep.flag(MEDIUM, "appended-data",
+                     f"{len(tail)} bytes appended after the JPEG end marker ({describe_blob(tail)}, entropy {entropy(tail):.2f})")
+
+
+def analyze_png(rep, data):
+    S = "PNG metadata"
+    i, n, iend = 8, len(data), None
+    while i + 12 <= n:
+        ln, ctype = struct.unpack_from(">I4s", data, i)
+        body = data[i + 8: i + 8 + ln]
+        if ctype == b"IHDR" and ln >= 8:
+            rep.add(S, "Dimensions", "%d x %d" % struct.unpack_from(">II", body))
+        elif ctype in (b"tEXt", b"zTXt", b"iTXt"):
+            key, _, rest = body.partition(b"\x00")
+            try:
+                if ctype == b"zTXt":
+                    rest = zlib.decompressobj().decompress(rest[1:], 1 << 20)
+                elif ctype == b"iTXt":
+                    comp = rest[:1] == b"\x01"
+                    rest = rest[2:].split(b"\x00", 2)[-1]
+                    if comp:
+                        rest = zlib.decompressobj().decompress(rest, 1 << 20)
+            except zlib.error:
+                rest = b"<undecodable>"
+            rep.extra.append(rest)
+            k = btext(key, 60)
+            rep.add(S, k, btext(rest, 300))
+            if k.lower() == "software" and EDITORS.search(btext(rest)):
+                rep.flag(LOW, "image", f"image was processed by editing/generation software: {btext(rest, 80)}")
+            if k.lower() in ("parameters", "prompt", "workflow"):
+                rep.flag(LOW, "image", f"AI image-generation metadata present (PNG '{k}' chunk)")
+        elif ctype == b"eXIf":
+            report_exif(rep, body, S)
+        elif ctype == b"tIME" and ln == 7:
+            y, mo, d, h, mi, s = struct.unpack(">HBBBBB", body)
+            rep.add(S, "Last modified (tIME)", f"{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+            rep.date("PNG tIME", f"{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}", True)
+        i += 12 + ln
+        if ctype == b"IEND":
+            iend = i
+            break
+    if not rep.complete:
+        return
+    if iend is None:
+        rep.flag(LOW, "image", "PNG has no IEND chunk (truncated or malformed)")
+    else:
+        tail = data[iend:].strip(b"\x00\r\n ")
+        if len(tail) > 8:
+            rep.flag(MEDIUM, "appended-data",
+                     f"{len(tail)} bytes appended after the PNG end chunk ({describe_blob(tail)}, entropy {entropy(tail):.2f})")
+
+
+# --------------------------------------------------------------------------
+# PDF
+# --------------------------------------------------------------------------
+PDF_TOKENS = ["JavaScript", "JS", "OpenAction", "AA", "Launch", "EmbeddedFile", "RichMedia", "XFA",
+              "SubmitForm", "GoToR", "GoToE", "ImportData", "Encrypt", "ObjStm", "URI", "AcroForm"]
+PDF_TOKEN_RE = {t: re.compile(rb"/" + t.encode() + rb"(?![A-Za-z0-9])") for t in PDF_TOKENS}
+PDF_INFO_RE = re.compile(rb"/(Author|Creator|Producer|Company|Subject|Keywords|CreationDate|ModDate)\s*"
+                         rb"(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>)", re.S)
+OFFENSIVE_TOOLS = re.compile(r"metasploit|msfvenom|cobalt ?strike|evilpdf|make-pdf|peepdf|badpdf|"
+                             r"malicious|exploit|payload|\bkali\b|parrot ?os", re.I)
+
+
+def pdf_string(tok):
+    if tok[:1] == b"(":
+        raw = re.sub(rb"\\([0-7]{1,3})", lambda m: bytes([int(m.group(1), 8) & 255]), tok[1:-1])
+        raw = re.sub(rb"\\(.)", lambda m: {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(m.group(1), m.group(1)), raw, flags=re.S)
+    else:
+        h = re.sub(rb"\s", b"", tok[1:-1])
+        raw = bytes.fromhex((h + b"0" * (len(h) % 2)).decode())
+    if raw[:2] == b"\xfe\xff":
+        return raw[2:].decode("utf-16-be", "replace")
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw[3:].decode("utf-8", "replace")
+    return raw.decode("latin-1")
+
+
+def analyze_pdf(rep, data):
+    S = "PDF metadata"
+    start = data.find(b"%PDF-")
+    rep.add(S, "PDF version", btext(data[start + 5: start + 8]))
+    if start > 0:
+        rep.flag(LOW, "pdf", f"{start} bytes of data precede the %PDF header (possible polyglot file)")
+
+    blobs, total = [data], 0
+    for i, m in enumerate(re.finditer(rb"stream\r?\n", data)):
+        if i >= 5000 or total > 64 << 20:
+            break
+        end = data.find(b"endstream", m.end())
+        if end < 0:
+            break
+        try:
+            out = zlib.decompressobj().decompress(data[m.end(): end], 4 << 20)
+        except zlib.error:
+            continue
+        total += len(out)
+        blobs.append(out)
+    rep.extra.extend(blobs[1:])
+
+    counts = {t: sum(len(r.findall(b)) for b in blobs) for t, r in PDF_TOKEN_RE.items()}
+    encrypted = counts["Encrypt"] > 0
+    info = collections.defaultdict(list)
+    for b in blobs:
+        for m in PDF_INFO_RE.finditer(b):
+            try:
+                v = pdf_string(m.group(2)).strip()
+            except ValueError:
+                continue
+            k = m.group(1).decode()
+            if v and v not in info[k] and len(info[k]) < 5:
+                info[k].append(v)
+    if not encrypted:
+        for k in ("Author", "Creator", "Producer", "Company", "Subject", "Keywords", "CreationDate", "ModDate"):
+            for v in info.get(k, []):
+                rep.add(S, k, v)
+        for v in info.get("CreationDate", []):
+            rep.date("PDF CreationDate", v)
+        for v in info.get("ModDate", []):
+            rep.date("PDF ModDate", v, True)
+        tools = " ".join(info.get("Creator", []) + info.get("Producer", []) + info.get("Author", []))
+        if OFFENSIVE_TOOLS.search(tools):
+            rep.flag(MEDIUM, "pdf", "author/creator/producer metadata references offensive tooling or suspicious terms")
+        if len(info.get("Producer", [])) > 1:
+            rep.flag(LOW, "pdf", "several different Producer values: the document was re-processed by different tools")
+    active = {t: c for t, c in counts.items() if c and t not in ("ObjStm",)}
+    if active:
+        rep.add(S, "Active/notable keys", ", ".join(f"/{t}×{c}" for t, c in active.items()))
+
+    js = counts["JavaScript"] + counts["JS"]
+    auto = counts["OpenAction"] + counts["AA"]
+    if js and auto:
+        rep.flag(HIGH, "pdf", "JavaScript combined with an automatic action (/OpenAction or /AA): code runs on open")
+    elif js:
+        rep.flag(MEDIUM, "pdf", f"document contains JavaScript ({js} reference(s))")
+    elif counts["OpenAction"]:
+        rep.flag(LOW, "pdf", "document defines an automatic open action (/OpenAction)")
+    if counts["Launch"]:
+        rep.flag(HIGH, "pdf", "/Launch action present: document can start an external program")
+    if counts["EmbeddedFile"]:
+        rep.flag(MEDIUM, "pdf", f"document carries {counts['EmbeddedFile']} embedded file(s)")
+    if counts["RichMedia"]:
+        rep.flag(MEDIUM, "pdf", "embedded rich media (Flash/3D) object")
+    for t in ("GoToR", "GoToE", "SubmitForm", "ImportData"):
+        if counts[t]:
+            rep.flag(LOW, "pdf", f"/{t} action present (reaches out to a remote resource or other file)")
+    if counts["XFA"]:
+        rep.flag(LOW, "pdf", "XFA form present (scriptable form technology, frequent exploit vector)")
+    if encrypted:
+        rep.flag(LOW, "pdf", "document is encrypted: metadata and content cannot be inspected statically")
+
+    bad = set()
+    for b in blobs:
+        for m in re.finditer(rb"/(?:[A-Za-z0-9]*#[0-9A-Fa-f]{2})+[A-Za-z0-9#]*", b):
+            name = re.sub(rb"#([0-9A-Fa-f]{2})", lambda x: bytes([int(x.group(1), 16)]), m.group(0)[1:])
+            if name.decode("latin-1") in PDF_TOKENS:
+                bad.add(btext(m.group(0)))
+    if bad:
+        rep.flag(HIGH, "pdf", "hex-obfuscated PDF keywords used to evade scanners: " + ", ".join(sorted(bad)[:5]))
+
+    eofs = len(re.findall(rb"%%EOF", data))
+    if eofs > 1:
+        rep.add(S, "Incremental updates", f"{eofs - 1} (document was modified after first save)")
+    last = data.rfind(b"%%EOF")
+    if rep.complete and last >= 0:
+        tail = data[last + 5:].strip(b"\x00\r\n ")
+        if len(tail) > 64:
+            rep.flag(MEDIUM, "appended-data",
+                     f"{len(tail)} bytes appended after the final %%EOF ({describe_blob(tail)}, entropy {entropy(tail):.2f})")
+    elif rep.complete:
+        rep.flag(LOW, "pdf", "no %%EOF marker (truncated or malformed)")
+
+
+# --------------------------------------------------------------------------
+# ZIP family: generic archive, OOXML, ODF
+# --------------------------------------------------------------------------
+def xml_field(xml, tag):
+    m = re.search(rb"<" + tag + rb"(?:\s[^>]*)?>([^<]{1,400})</", xml)
+    return m.group(1).decode("utf-8", "replace").strip() if m else None
+
+
+def analyze_zip(rep, zf):
+    S = "Archive"
+    infos = zf.infolist()
+    names = [i.filename for i in infos]
+    code = rep.type_code
+    total = sum(i.file_size for i in infos)
+    packed = sum(i.compress_size for i in infos)
+    rep.add(S, "Entries", len(infos))
+    rep.add(S, "Uncompressed size", human(total))
+    if zf.comment:
+        rep.add(S, "Comment", btext(zf.comment, 200))
+    stamps = sorted(i.date_time for i in infos if i.date_time[0] > 1980)
+    if stamps:
+        rep.add(S, "Entry dates", "%04d-%02d-%02d %02d:%02d:%02d" % stamps[0] + "  ..  " + "%04d-%02d-%02d %02d:%02d:%02d" % stamps[-1])
+
+    if total > 100 << 20 and packed and total / packed > 200:
+        rep.flag(MEDIUM, "archive", f"extreme compression ratio ({total // packed}:1) - possible decompression bomb")
+    enc = [i.filename for i in infos if i.flag_bits & 1]
+    if enc:
+        rep.flag(MEDIUM, "archive", f"{len(enc)} password-protected entr{'y' if len(enc) == 1 else 'ies'} (content hidden from scanners)")
+    trav = [n for n in names if n.startswith(("/", "\\")) or ".." in re.split(r"[\\/]", n) or re.match(r"[A-Za-z]:", n)]
+    if trav:
+        rep.flag(HIGH, "archive", "entries escape the extraction directory (path traversal): " + ", ".join(trav[:3]))
+    links = [i.filename for i in infos if (i.external_attr >> 16) & 0o170000 == 0o120000]
+    if links:
+        rep.flag(MEDIUM, "archive", f"archive contains symbolic links ({', '.join(links[:3])})")
+    if code not in ("JAR", "APK"):
+        danger = [n for n in names if n.rsplit(".", 1)[-1].lower() in DANGEROUS_EXT and not n.endswith("/")]
+        if danger:
+            double = [n for n in danger if re.search(r"\.[a-z0-9]{2,4}\.[a-z0-9]{2,5}$", n.lower())
+                      and n.lower().rsplit(".", 2)[-2] in LURE_EXT]
+            sev = HIGH if double or code in ("OOXML", "ODF") else MEDIUM
+            rep.flag(sev, "archive", f"{len(danger)} executable/script/shortcut file(s) inside: " + ", ".join(danger[:4]))
+    if rep.sections.get(S) is not None:
+        show = names[:12] + ([f"... {len(names) - 12} more"] if len(names) > 12 else [])
+        rep.add(S, "Contents", show)
+
+    def read(name, cap=20 << 20):
+        try:
+            info = zf.getinfo(name)
+            if info.file_size > cap or info.flag_bits & 1:
+                return b""
+            return zf.read(name)
+        except (KeyError, RuntimeError, zipfile.BadZipFile, zlib.error, NotImplementedError, OSError):
+            return b""
+
+    budget = 64 << 20
+    for i in infos:  # feed text members to the string/IOC scan
+        if i.filename.lower().rsplit(".", 1)[-1] in ("xml", "rels", "vml", "txt", "json", "html", "htm", "js", "mf", "bas"):
+            blob = read(i.filename)
+            budget -= len(blob)
+            if budget < 0:
+                break
+            rep.extra.append(blob)
+
+    if code == "OOXML":
+        analyze_ooxml(rep, names, read)
+    elif code == "ODF":
+        analyze_odf(rep, names, read)
+
+
+def analyze_ooxml(rep, names, read):
+    S = "Document metadata"
+    core, app = read("docProps/core.xml"), read("docProps/app.xml")
+    for label, tag in (("Title", rb"dc:title"), ("Author", rb"dc:creator"), ("Last modified by", rb"cp:lastModifiedBy"),
+                       ("Created", rb"dcterms:created"), ("Modified", rb"dcterms:modified"),
+                       ("Last printed", rb"cp:lastPrinted"), ("Revision", rb"cp:revision")):
+        rep.add(S, label, xml_field(core, tag))
+    for label, tag in (("Application", rb"Application"), ("App version", rb"AppVersion"), ("Company", rb"Company"),
+                       ("Manager", rb"Manager"), ("Template", rb"Template"), ("Editing minutes", rb"TotalTime"),
+                       ("Hyperlink base", rb"HyperlinkBase")):
+        rep.add(S, label, xml_field(app, tag))
+    created, modified = xml_field(core, rb"dcterms:created"), xml_field(core, rb"dcterms:modified")
+    rep.date("document created", created)
+    rep.date("document modified", modified, True)
+    c, m = parse_date(created or ""), parse_date(modified or "")
+    if c and m and m < c - dt.timedelta(days=1):
+        rep.flag(LOW, "timestamps", f"document 'modified' date ({modified}) is earlier than its 'created' date ({created})")
+    if not core:
+        rep.flag(LOW, "office", "core properties are missing (metadata stripped or generated by a non-Office tool)")
+    who = " ".join(filter(None, (xml_field(core, rb"dc:creator"), xml_field(core, rb"cp:lastModifiedBy"))))
+    if OFFENSIVE_TOOLS.search(who):
+        rep.flag(MEDIUM, "office", f"author metadata references offensive tooling or suspicious terms: {who}")
+    tmpl = xml_field(app, rb"Template") or ""
+    if re.match(r"(?i)(https?:|\\\\)", tmpl):
+        rep.flag(HIGH, "office", f"document template is loaded from a remote location: {tmpl}")
+
+    low = [n.lower() for n in names]
+    if any(n.endswith("vbaproject.bin") for n in low):
+        vba = b"".join(read(n) for n in names if n.lower().endswith("vbaproject.bin"))
+        auto = sorted({btext(x) for x in re.findall(rb"(?i)Auto_?Open|Auto_?Close|AutoExec|Document_?Open|Workbook_?Open", vba)})
+        rep.flag(HIGH, "office", "VBA macro project present" + (f" with auto-run entry points: {', '.join(auto)}" if auto else ""))
+        rep.extra.append(vba)
+    if any("/macrosheets/" in n for n in low):
+        rep.flag(HIGH, "office", "Excel 4.0 (XLM) macro sheet present")
+    emb = [n for n in names if "/embeddings/" in n.lower()]
+    if emb:
+        rep.flag(MEDIUM, "office", f"{len(emb)} embedded object(s): " + ", ".join(emb[:3]))
+    if any("/activex/" in n for n in low):
+        rep.flag(MEDIUM, "office", "ActiveX controls present")
+    if any("/externallinks/" in n for n in low):
+        rep.flag(LOW, "office", "workbook links to external workbooks")
+
+    for n in names:
+        if not n.lower().endswith(".rels"):
+            continue
+        for rel in re.findall(rb"<Relationship\b[^>]*>", read(n)):
+            if b'TargetMode="External"' not in rel:
+                continue
+            tm, ty = re.search(rb'Target="([^"]*)"', rel), re.search(rb'Type="([^"]*)"', rel)
+            target = btext(tm.group(1), 200) if tm else "?"
+            kind = btext(ty.group(1)).rsplit("/", 1)[-1] if ty else "?"
+            lk = kind.lower()
+            if lk == "hyperlink" and not re.match(r"(?i)(file:|\\\\|mhtml:|ms-)", target):
+                continue  # ordinary link, reported with the URLs
+            if lk in ("attachedtemplate", "oleobject", "frame", "subdocument") or re.match(r"(?i)(mhtml:|ms-msdt:|ms-)", target):
+                rep.flag(HIGH, "office", f"external {kind} is fetched when the document opens (remote injection): {target}")
+            elif re.match(r"(?i)(file:|\\\\)", target):
+                rep.flag(HIGH if lk != "hyperlink" else MEDIUM, "office",
+                         f"external {kind} points to a file/SMB location (credential leak on open): {target}")
+            else:
+                rep.flag(MEDIUM, "office", f"external {kind} is loaded from: {target}")
+
+    for n in names:
+        ln = n.lower()
+        if ln in ("word/document.xml", "xl/workbook.xml") or ln.startswith(("word/header", "word/footer")):
+            x = read(n)
+            if re.search(rb"<w:instrText[^>]*>[^<]*\bDDE(?:AUTO)?\b", x):
+                rep.flag(HIGH, "office", "DDE field present: document can execute commands without macros")
+            if b'state="veryHidden"' in x:
+                rep.flag(MEDIUM, "office", "workbook contains 'very hidden' sheets")
+
+
+def analyze_odf(rep, names, read):
+    S = "Document metadata"
+    meta = read("meta.xml")
+    for label, tag in (("Title", rb"dc:title"), ("Initial author", rb"meta:initial-creator"), ("Author", rb"dc:creator"),
+                       ("Created", rb"meta:creation-date"), ("Modified", rb"dc:date"),
+                       ("Generator", rb"meta:generator"), ("Editing cycles", rb"meta:editing-cycles")):
+        rep.add(S, label, xml_field(meta, tag))
+    rep.date("document created", xml_field(meta, rb"meta:creation-date"))
+    rep.date("document modified", xml_field(meta, rb"dc:date"), True)
+    if any(n.startswith(("Basic/", "Scripts/")) for n in names):
+        rep.flag(HIGH, "office", "document contains macros (Basic/ or Scripts/ library)")
+
+
+# --------------------------------------------------------------------------
+# OLE2 (legacy Office, MSI) and RTF
+# --------------------------------------------------------------------------
+def u16s(s):
+    return s.encode("utf-16-le")
+
+
+OLE_PROPS = {2: "Title", 3: "Subject", 4: "Author", 5: "Keywords", 6: "Comments", 7: "Template",
+             8: "Last saved by", 9: "Revision", 11: "Last printed", 12: "Created", 13: "Last saved",
+             18: "Application"}
+
+
+def analyze_ole(rep, data):
+    S = "Document metadata"
+    kinds = [(u16s("WordDocument"), "Word document"), (u16s("Workbook"), "Excel workbook"),
+             (u16s("PowerPoint Document"), "PowerPoint presentation"), (u16s("__substg1.0_"), "Outlook message"),
+             (u16s("\x05DigitalSignature"), None)]
+    for needle, label in kinds:
+        if label and needle in data:
+            rep.type_desc = f"OLE2 compound document ({label})"
+            break
+    idx = data.find(bytes.fromhex("e0859ff2f94f6810ab9108002b27b3d9"))  # SummaryInformation FMTID
+    if idx >= 28:
+        try:
+            base = idx - 28
+            sec = base + struct.unpack_from("<I", data, idx + 16)[0]
+            nprops = struct.unpack_from("<I", data, sec + 4)[0]
+            props = [struct.unpack_from("<II", data, sec + 8 + 8 * i) for i in range(min(nprops, 64))]
+            cp = "cp1252"
+            for pid, off in props:
+                if pid == 1 and struct.unpack_from("<H", data, sec + off + 4)[0] == 65001:
+                    cp = "utf-8"
+            for pid, off in props:
+                label, p = OLE_PROPS.get(pid), sec + off
+                if not label:
+                    continue
+                vt = struct.unpack_from("<I", data, p)[0] & 0xFFFF
+                if vt == 30:
+                    ln = struct.unpack_from("<I", data, p + 4)[0]
+                    val = data[p + 8: p + 8 + min(ln, 1024)].split(b"\x00")[0].decode(cp, "replace")
+                elif vt == 31:
+                    ln = struct.unpack_from("<I", data, p + 4)[0]
+                    val = data[p + 8: p + 8 + 2 * min(ln, 512)].decode("utf-16-le", "replace").split("\x00")[0]
+                elif vt == 64:
+                    d = filetime(struct.unpack_from("<Q", data, p + 4)[0])
+                    if not d:
+                        continue
+                    val = d.strftime("%Y-%m-%d %H:%M:%S UTC")
+                    if pid in (12, 13):
+                        rep.date(f"document {label.lower()}", d, pid == 13)
+                else:
+                    continue
+                rep.add(S, label, val.strip())
+        except PARSE_ERRORS:
+            pass
+    vba = u16s("_VBA_PROJECT") in data or (u16s("Macros") in data and u16s("VBA") in data)
+    if vba:
+        auto = sorted({btext(x) for x in re.findall(rb"(?i)Auto_?Open|Auto_?Close|AutoExec|Document_?Open|Workbook_?Open", data)})
+        rep.flag(HIGH, "office", "VBA macro project present" + (f" with auto-run entry points: {', '.join(auto)}" if auto else ""))
+    if u16s("Equation Native") in data:
+        rep.flag(HIGH, "office", "Equation Editor object present (CVE-2017-11882 family exploit vector)")
+    if u16s("\x01Ole10Native") in data:
+        rep.flag(MEDIUM, "office", "embedded OLE package (arbitrary file embedded in the document)")
+    if u16s("EncryptedPackage") in data:
+        rep.flag(MEDIUM, "office", "document is password-encrypted (content hidden from scanners)")
+
+
+def analyze_rtf(rep, data):
+    S = "Document metadata"
+    for m in re.finditer(rb"\{\\(author|operator|company|title|manager|subject)\s+([^{}\\]{1,200})\}", data):
+        rep.add(S, m.group(1).decode().capitalize(), btext(m.group(2)))
+    low = data.lower()
+    objs = low.count(b"\\objdata")
+    if objs:
+        rep.flag(MEDIUM, "office", f"{objs} embedded OLE object(s) in RTF (\\objdata)")
+    if b"\\objupdate" in low:
+        rep.flag(HIGH, "office", "\\objupdate forces embedded objects to load on open (exploit delivery technique)")
+    if re.search(rb"4571756174696f6e|45\s*71\s*75\s*61\s*74\s*69\s*6f\s*6e", low):
+        rep.flag(HIGH, "office", "hex-encoded Equation Editor object (CVE-2017-11882 family exploit vector)")
+    if re.search(rb"\\\*?\\template\s+(?:https?:|\\\\\\\\)", low):
+        rep.flag(HIGH, "office", "RTF loads a remote template")
+    if b"ddeauto" in low:
+        rep.flag(HIGH, "office", "DDEAUTO field: document can execute commands")
+
+
+# --------------------------------------------------------------------------
+# PE / ELF / LNK
+# --------------------------------------------------------------------------
+PACKER_SECTIONS = {"upx0", "upx1", "upx2", ".aspack", ".adata", ".themida", ".vmp0", ".vmp1", ".vmp2", ".petite",
+                   ".mpress1", ".mpress2", ".nsp0", ".nsp1", ".enigma1", ".enigma2", "pec1", "pec2", "pecompact2",
+                   ".packed", ".rlpack", ".spack", ".svkp", ".taz", ".yp", ".y0da", ".perplex", ".winlice", ".boom"}
+PE_MACHINES = {0x14C: "x86", 0x8664: "x86-64", 0x1C0: "ARM", 0x1C4: "ARMv7", 0xAA64: "ARM64"}
+API_GROUPS = {
+    "process injection": [b"VirtualAllocEx", b"WriteProcessMemory", b"CreateRemoteThread", b"NtUnmapViewOfSection",
+                          b"QueueUserAPC", b"SetThreadContext", b"RtlCreateUserThread", b"NtCreateThreadEx"],
+    "keylogging/hooks": [b"GetAsyncKeyState", b"SetWindowsHookEx", b"GetKeyboardState"],
+    "download/network": [b"URLDownloadToFile", b"InternetOpenUrl", b"WinHttpOpen", b"HttpSendRequest"],
+    "credential access": [b"MiniDumpWriteDump", b"LsaRetrievePrivateData", b"CredEnumerate", b"SamIConnect"],
+    "anti-debugging": [b"CheckRemoteDebuggerPresent", b"NtQueryInformationProcess", b"NtSetInformationThread"],
+}
+
+
+def pe_version_info(data):
+    out = {}
+    for key in ("CompanyName", "FileDescription", "FileVersion", "InternalName", "OriginalFilename",
+                "ProductName", "LegalCopyright"):
+        i = data.find(u16s(key) + b"\x00\x00")
+        if i < 0:
+            continue
+        p = i + 2 * len(key) + 2
+        while p % 4:
+            p += 1
+        while data[p: p + 2] == b"\x00\x00" and p < i + 2 * len(key) + 12:
+            p += 2
+        end = p
+        while end < len(data) - 1 and end - p < 512 and data[end: end + 2] != b"\x00\x00":
+            end += 2
+        val = data[p:end].decode("utf-16-le", "replace").strip()
+        if val:
+            out[key] = val
+    return out
+
+
+def analyze_pe(rep, data, name, now):
+    S = "PE metadata"
+    lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    coff = lfanew + 4
+    machine, nsec, ts, _, _, optsize, chars = struct.unpack_from("<HHIIIHH", data, coff)
+    opt = coff + 20
+    is64 = struct.unpack_from("<H", data, opt)[0] == 0x20B
+    entry = struct.unpack_from("<I", data, opt + 16)[0]
+    ddir = opt + (112 if is64 else 96)
+    ndirs = min(struct.unpack_from("<I", data, ddir - 4)[0], 16)
+    dirs = [struct.unpack_from("<II", data, ddir + 8 * i) for i in range(ndirs)]
+    kind = "DLL" if chars & 0x2000 else "driver/native" if struct.unpack_from("<H", data, opt + 68)[0] == 1 else "EXE"
+    rep.add(S, "Format", f"{'PE32+' if is64 else 'PE32'} {kind}, {PE_MACHINES.get(machine, hex(machine))}"
+            + (", .NET" if ndirs > 14 and dirs[14][0] else ""))
+    rep.add(S, "Compile time", f"{fmt_ts(ts)} (0x{ts:08x})")
+    if ts == 0:
+        rep.flag(LOW, "pe", "compile timestamp is zeroed")
+    elif ts > now + 86400:
+        rep.flag(LOW, "pe", f"compile timestamp is in the future ({fmt_ts(ts)}): forged or a reproducible-build hash")
+    elif ts < 946684800:
+        rep.flag(LOW, "pe", f"compile timestamp is implausibly old ({fmt_ts(ts)}): forged or legacy Delphi default")
+    else:
+        rep.date("PE compile time", dt.datetime.fromtimestamp(ts, UTC).replace(tzinfo=None))
+
+    sect = opt + optsize
+    rows, raw_end, ep_section = [], 0, None
+    for i in range(min(nsec, 96)):
+        p = sect + 40 * i
+        sname = data[p: p + 8].rstrip(b"\x00").decode("latin-1")
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, p + 8)
+        sch = struct.unpack_from("<I", data, p + 36)[0]
+        ent = entropy(data[rptr: rptr + rsize]) if rsize else 0.0
+        flags = ("R" if sch & 0x40000000 else "-") + ("W" if sch & 0x80000000 else "-") + ("X" if sch & 0x20000000 else "-")
+        rows.append(f"{clean(sname) or '(unnamed)':<10} {flags}  raw {rsize:>9}  entropy {ent:.2f}")
+        raw_end = max(raw_end, rptr + rsize)
+        if vaddr <= entry < vaddr + max(vsize, rsize):
+            ep_section = (sname, sch, i)
+        if sname.lower() in PACKER_SECTIONS:
+            rep.flag(MEDIUM, "pe", f"section '{sname}' is characteristic of a packer/protector")
+        if sch & 0x80000000 and sch & 0x20000000:
+            rep.flag(MEDIUM, "pe", f"section '{sname}' is both writable and executable (self-modifying/unpacking code)")
+        if ent > 7.2 and rsize > 2048:
+            rep.flag(LOW if sname.lower() in (".rsrc", ".reloc") else MEDIUM, "pe",
+                     f"section '{sname}' has very high entropy ({ent:.2f}): packed or encrypted content")
+    rep.add(S, "Sections", rows)
+    if ep_section and not ep_section[1] & 0x20000000:
+        rep.flag(MEDIUM, "pe", f"entry point lies in non-executable section '{ep_section[0]}'")
+    elif entry and ep_section is None and kind != "DLL":
+        rep.flag(MEDIUM, "pe", "entry point lies outside every section")
+
+    sec_off, sec_size = dirs[4] if ndirs > 4 else (0, 0)
+    if sec_size:
+        rep.add(S, "Signature", "Authenticode signature present (not verified)")
+    else:
+        rep.add(S, "Signature", "none (unsigned)")
+        rep.flag(INFO, "pe", "executable is not Authenticode-signed")
+    if rep.complete and raw_end and len(data) > raw_end:
+        ov = data[raw_end: sec_off] if sec_off >= raw_end and sec_size else data[raw_end:]
+        if len(ov) > 512:
+            rep.flag(LOW, "appended-data",
+                     f"{len(ov)} bytes of overlay data after the last section ({describe_blob(ov)}, entropy {entropy(ov):.2f})")
+    for m in re.finditer(rb"RSDS.{20}([^\x00]{4,260})\x00", data, re.S):
+        rep.add(S, "PDB path", btext(m.group(1)))
+        break
+    vi = pe_version_info(data)
+    for k, v in vi.items():
+        rep.add(S, k, v)
+    orig = vi.get("OriginalFilename", "")
+    if orig and orig.lower().rsplit(".", 1)[0] not in name.lower():
+        rep.flag(LOW, "pe", f"file was renamed: original filename in version info is '{orig}'")
+    if b"UPX!" in data[:4096] or b"UPX!" in data[-4096:]:
+        rep.flag(MEDIUM, "pe", "UPX packer signature found")
+    for group, apis in API_GROUPS.items():
+        hit = [a.decode() for a in apis if a in data]
+        if hit:
+            rep.add(S, f"APIs: {group}", ", ".join(hit))
+            if group == "process injection" and len(hit) >= 3:
+                rep.flag(MEDIUM, "pe", "references a full process-injection API set: " + ", ".join(hit))
+            elif group == "credential access":
+                rep.flag(MEDIUM, "pe", "references credential-access APIs: " + ", ".join(hit))
+            elif group == "keylogging/hooks" and len(hit) >= 2:
+                rep.flag(LOW, "pe", "references keyboard capture APIs: " + ", ".join(hit))
+
+
+ELF_MACHINES = {3: "x86", 62: "x86-64", 40: "ARM", 183: "AArch64", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64",
+                243: "RISC-V", 22: "s390", 2: "SPARC", 42: "SuperH"}
+ELF_TYPES = {1: "relocatable object", 2: "executable", 3: "shared object / PIE executable", 4: "core dump"}
+
+
+def analyze_elf(rep, data):
+    S = "ELF metadata"
+    is64 = data[4] == 2
+    e = "<" if data[5] == 1 else ">"
+    etype, machine = struct.unpack_from(e + "HH", data, 16)
+    if is64:
+        phoff, shoff = struct.unpack_from(e + "QQ", data, 32)
+        phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(e + "HHHHH", data, 54)
+    else:
+        phoff, shoff = struct.unpack_from(e + "II", data, 28)
+        phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from(e + "HHHHH", data, 42)
+    rep.add(S, "Format", f"{'64' if is64 else '32'}-bit {'LSB' if e == '<' else 'MSB'} "
+            f"{ELF_TYPES.get(etype, hex(etype))}, {ELF_MACHINES.get(machine, 'machine ' + str(machine))}")
+
+    interp = None
+    for i in range(min(phnum, 128)):
+        p = phoff + i * phentsize
+        if is64:
+            ptype, pflags, poff, _, _, pfilesz = struct.unpack_from(e + "IIQQQQ", data, p)
+        else:
+            ptype, poff, _, _, pfilesz, _, pflags = struct.unpack_from(e + "IIIIIII", data, p)
+        if ptype == 3:
+            interp = data[poff: poff + pfilesz].split(b"\x00")[0]
+        elif ptype == 1 and pflags & 3 == 3:
+            rep.flag(MEDIUM, "elf", "loadable segment is both writable and executable (self-modifying/unpacking code)")
+        elif ptype == 0x6474E551 and pflags & 1:
+            rep.flag(LOW, "elf", "executable stack is enabled")
+    if interp:
+        rep.add(S, "Interpreter", btext(interp))
+        if not interp.startswith((b"/lib", b"/usr/lib", b"/system/bin", b"/libexec", b"/nix/", b"/gnu/")):
+            rep.flag(MEDIUM, "elf", f"unusual program interpreter: {btext(interp)}")
+    elif etype in (2, 3) and phnum:
+        rep.add(S, "Linking", "static (no interpreter)")
+
+    secs = {}
+    if shoff and shnum and shstrndx < shnum:
+        def shdr(i):
+            p = shoff + i * shentsize
+            if is64:
+                n, t, _, _, off, size = struct.unpack_from(e + "IIQQQQ", data, p)
+            else:
+                n, t, _, _, off, size = struct.unpack_from(e + "IIIIII", data, p)
+            return n, t, off, size
+        _, _, stroff, strsize = shdr(shstrndx)
+        strtab = data[stroff: stroff + strsize]
+        for i in range(min(shnum, 512)):
+            n, t, off, size = shdr(i)
+            secs[strtab[n: strtab.find(b"\x00", n)].decode("latin-1")] = (t, off, size)
+    if not secs and rep.complete and etype in (2, 3):
+        rep.flag(MEDIUM, "elf", "section headers are missing or stripped (typical of packed or hand-crafted binaries)")
+    elif secs:
+        rep.add(S, "Symbols", "present (.symtab)" if ".symtab" in secs else "stripped")
+        if ".comment" in secs:
+            _, off, size = secs[".comment"]
+            rep.add(S, "Compiler", [btext(c) for c in data[off: off + min(size, 4096)].split(b"\x00") if c][:4])
+        if ".note.gnu.build-id" in secs:
+            _, off, size = secs[".note.gnu.build-id"]
+            namesz, descsz = struct.unpack_from(e + "II", data, off)
+            start = off + 12 + ((namesz + 3) & ~3)
+            rep.add(S, "Build ID", data[start: start + descsz].hex())
+        if ".dynamic" in secs and ".dynstr" in secs:
+            _, doff, dsize = secs[".dynamic"]
+            _, soff, ssize = secs[".dynstr"]
+            dynstr = data[soff: soff + ssize]
+            step, fmt = (16, e + "qQ") if is64 else (8, e + "iI")
+            needed = []
+            for p in range(doff, doff + min(dsize, 16384), step):
+                tag, val = struct.unpack_from(fmt, data, p)
+                if tag == 0:
+                    break
+                if tag in (1, 15, 29) and val < len(dynstr):
+                    s = dynstr[val: dynstr.find(b"\x00", val)]
+                    if tag == 1:
+                        needed.append(btext(s))
+                    else:
+                        rep.add(S, "RPATH/RUNPATH", btext(s))
+                        if re.search(rb"(^|:)(/tmp|/dev/shm|/var/tmp|\.{1,2}(/|:|$))", s):
+                            rep.flag(MEDIUM, "elf", f"library search path points to an untrusted location: {btext(s)}")
+            rep.add(S, "Needed libraries", needed)
+    if b"UPX!" in data:
+        rep.flag(MEDIUM, "elf", "UPX packer signature found")
+    ent = entropy(data)
+    if ent > 7.2:
+        rep.flag(MEDIUM, "elf", f"very high overall entropy ({ent:.2f}): packed or encrypted binary")
+
+
+LOLBINS = re.compile(r"(?i)\b(cmd|powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32|certutil|bitsadmin|"
+                     r"msiexec|forfiles|conhost|curl|wmic|schtasks)(\.exe)?\b")
+
+
+def analyze_lnk(rep, data):
+    S = "Shortcut metadata"
+    flags = struct.unpack_from("<I", data, 20)[0]
+    for label, off in (("Target created", 28), ("Target accessed", 36), ("Target modified", 44)):
+        d = filetime(struct.unpack_from("<Q", data, off)[0])
+        if d:
+            rep.add(S, label, d.strftime("%Y-%m-%d %H:%M:%S UTC"))
+    showcmd = struct.unpack_from("<I", data, 60)[0]
+    pos = 76
+    if flags & 1:
+        pos += 2 + struct.unpack_from("<H", data, pos)[0]
+    target = ""
+    if flags & 2:
+        size = struct.unpack_from("<I", data, pos)[0]
+        if struct.unpack_from("<I", data, pos + 8)[0] & 1:
+            lb = pos + struct.unpack_from("<I", data, pos + 16)[0]
+            target = data[lb: data.find(b"\x00", lb)].decode("cp1252", "replace")
+            rep.add(S, "Target path", target)
+        pos += size
+    strings = {}
+    for bit, label in ((4, "Description"), (8, "Relative path"), (16, "Working directory"),
+                       (32, "Arguments"), (64, "Icon location")):
+        if flags & bit:
+            n = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+            if flags & 0x80:
+                val = data[pos: pos + 2 * n].decode("utf-16-le", "replace")
+                pos += 2 * n
+            else:
+                val = data[pos: pos + n].decode("cp1252", "replace")
+                pos += n
+            strings[label] = val
+            rep.add(S, label, clean(val, 500))
+    args = strings.get("Arguments", "")
+    cmdline = " ".join((target, strings.get("Relative path", ""), args))
+    m = LOLBINS.search(cmdline)
+    if m:
+        rep.flag(HIGH, "lnk", f"shortcut launches a script host / system tool ({m.group(0)}) instead of a document")
+    if len(args) > 260:
+        rep.flag(MEDIUM, "lnk", f"unusually long argument string ({len(args)} chars)")
+    if re.search(r"\s{20,}", args):
+        rep.flag(MEDIUM, "lnk", "arguments are padded with whitespace to hide the command in the Properties dialog")
+    if showcmd == 7:
+        rep.flag(LOW, "lnk", "shortcut starts its target minimized (hidden window)")
+    icon = strings.get("Icon location", "").lower()
+    if m and re.search(r"\.(pdf|docx?|xlsx?|txt|jpe?g|png)\b|shell32|imageres", icon):
+        rep.flag(MEDIUM, "lnk", f"icon imitates a document/folder ({strings['Icon location']}) while running a command")
+    t = data.find(b"\x60\x00\x00\x00\x03\x00\x00\xa0")
+    if t >= 0 and t + 96 <= len(data):
+        machine = data[t + 16: t + 32].split(b"\x00")[0].decode("ascii", "replace")
+        mac = data[t + 58: t + 64].hex(":")
+        rep.add(S, "Created on machine", machine)
+        rep.add(S, "Creator MAC address", mac)
+        rep.flag(LOW, "attribution", f"shortcut embeds its creator's machine name '{machine}' and MAC {mac}")
+        if re.search(r"(?i)kali|parrot|commando|flare", machine):
+            rep.flag(MEDIUM, "attribution", f"creator machine name suggests an offensive-security distribution: {machine}")
+
+
+def analyze_markup(rep, data):
+    low = data.lower()
+    scripts = low.count(b"<script")
+    if rep.type_code == "SVG" and (scripts or re.search(rb"\son\w+\s*=", low)):
+        rep.flag(MEDIUM, "markup", "SVG image contains script (runs when opened in a browser)")
+    if b"atob(" in low and (b"new blob" in low or b"mssaveoropenblob" in low or b"createobjecturl" in low):
+        rep.flag(HIGH, "markup", "HTML smuggling pattern: page decodes an embedded payload and saves it as a file")
+    if re.search(rb"type\s*=\s*[\"']?password", low):
+        rep.flag(MEDIUM, "markup", "page contains a password form (credential phishing if received as an attachment)")
+    if re.search(rb"<meta[^>]+http-equiv\s*=\s*[\"']?refresh", low):
+        rep.flag(LOW, "markup", "page redirects automatically (meta refresh)")
+    if re.search(rb"(?:eval|document\.write)\s*\(\s*(?:unescape|atob|string\.fromcharcode)", low):
+        rep.flag(MEDIUM, "markup", "obfuscated JavaScript (eval/document.write of decoded data)")
+
+
+# --------------------------------------------------------------------------
+# generic content scans
+# --------------------------------------------------------------------------
+XMP_FIELDS = ["xmp:CreatorTool", "xmp:CreateDate", "xmp:ModifyDate", "xmp:MetadataDate", "pdf:Producer",
+              "xmpMM:DocumentID", "xmpMM:InstanceID", "xmpMM:OriginalDocumentID", "photoshop:Credit",
+              "photoshop:AuthorsPosition", "tiff:Make", "tiff:Model", "aux:SerialNumber", "exif:GPSLatitude",
+              "exif:GPSLongitude"]
+
+
+def analyze_xmp(rep, blobs):
+    S = "XMP metadata"
+    for b in blobs:
+        start = b.find(b"<x:xmpmeta")
+        if start < 0:
+            continue
+        end = b.find(b"</x:xmpmeta>", start)
+        xmp = b[start: end if end > 0 else start + 200000]
+        for f in XMP_FIELDS:
+            fb = f.encode()
+            m = re.search(rb"<" + fb + rb">([^<]{1,300})</|" + fb + rb'="([^"]{1,300})"', xmp)
+            if m:
+                val = btext(m.group(1) or m.group(2))
+                rep.add(S, f, val)
+                if f == "exif:GPSLatitude":
+                    rep.flag(MEDIUM, "privacy", "GPS coordinates embedded in XMP metadata")
+                if f == "xmp:CreatorTool" and EDITORS.search(val) and rep.type_code in ("JPEG", "PNG", "TIFF", "WEBP"):
+                    rep.flag(LOW, "image", f"image was processed by editing/generation software: {val}")
+        m = re.search(rb"<dc:creator>\s*<rdf:(?:Seq|Bag)>\s*<rdf:li[^>]*>([^<]{1,200})", xmp)
+        if m:
+            rep.add(S, "dc:creator", btext(m.group(1)))
+        hist = len(re.findall(rb"stEvt:action", xmp))
+        if hist:
+            rep.add(S, "Edit history entries", hist)
+        return
+
+
+PATTERNS = [(sev, desc, re.compile(rx, re.I)) for sev, desc, rx in [
+    (HIGH, "PowerShell with hidden/encoded/bypass flags",
+     rb"powershell(?:\.exe)?[^\r\n]{0,80}?\s-(?:e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16}|w(?:indowstyle)?\s+h(?:idden)?\b|nop\b|noni\b|ep\s+bypass|executionpolicy\s+bypass)"),
+    (HIGH, "PowerShell download-and-execute", rb"(?:IEX|Invoke-Expression)\b[^\r\n]{0,60}(?:Net\.WebClient|DownloadString|Invoke-WebRequest|\biwr\b)"),
+    (MEDIUM, "PowerShell/.NET downloader call", rb"\.DownloadString\(|\.DownloadFile\(|Start-BitsTransfer|Net\.WebClient"),
+    (HIGH, "pipe-to-shell download", rb"(?:curl|wget)\s[^\r\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"),
+    (HIGH, "reverse shell", rb"/dev/tcp/\d|\bnc(?:at)?\s+(?:-\w+\s+)*-e\s+/?\w|bash\s+-i\s+>&|socat\s[^\r\n]{0,60}exec:"),
+    (HIGH, "certutil used as downloader/decoder", rb"certutil(?:\.exe)?\s[^\r\n]{0,60}-(?:urlcache|decode)"),
+    (HIGH, "mshta remote/script execution", rb"mshta(?:\.exe)?\s+[\"']?(?:https?:|javascript:|vbscript:)"),
+    (HIGH, "regsvr32 remote scriptlet (Squiblydoo)", rb"regsvr32(?:\.exe)?\s[^\r\n]{0,60}/i:https?:"),
+    (HIGH, "shadow copy / backup deletion (ransomware behaviour)",
+     rb"vssadmin[^\r\n]{0,40}delete\s+shadows|wbadmin\s+delete\s+catalog|bcdedit[^\r\n]{0,60}recoveryenabled\s+no"),
+    (HIGH, "credential dumping tool strings", rb"mimikatz|sekurlsa::|lsadump::"),
+    (HIGH, "base64-encoded Windows executable", rb"TVqQAAMAAAAEAAAA|TVpQAAIAAAAEAA8A|TVoAAAAAAAAAAAAA"),
+    (MEDIUM, "bitsadmin transfer", rb"bitsadmin(?:\.exe)?\s[^\r\n]{0,60}/transfer"),
+    (MEDIUM, "Windows script host objects", rb"WScript\.Shell|Shell\.Application|Scripting\.FileSystemObject|MSXML2\.XMLHTTP"),
+    (MEDIUM, "persistence: scheduled task / Run key", rb"schtasks(?:\.exe)?\s[^\r\n]{0,40}/create|\\CurrentVersion\\Run(?:Once)?\b"),
+    (MEDIUM, "persistence/hijack via LD_PRELOAD", rb"LD_PRELOAD=|/etc/ld\.so\.preload"),
+    (MEDIUM, "drops executable into a temp directory", rb"chmod\s+(?:\+x|[0-7]*7[0-7]{2})\s+/(?:tmp|dev/shm|var/tmp)/"),
+    (MEDIUM, "anti-forensics: shell history tampering", rb"history\s+-c\b|unset\s+HISTFILE|HISTFILE=/dev/null"),
+    (MEDIUM, "base64 decode call", rb"FromBase64String|base64\s+(?:-d|--decode)\b"),
+]]
+
+URL_RE = re.compile(rb"(?:https?|ftps?|smb|file|ldaps?|wss?)://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]{3,400}", re.I)
+IP_RE = re.compile(rb"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+EMAIL_RE = re.compile(rb"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63})*\.[A-Za-z]{2,10}(?![A-Za-z0-9])")
+WINUSER_RE = re.compile(rb"[A-Za-z]:\\(?:Users|Documents and Settings)\\([^\\/:*?\"<>|\r\n\x00]{1,40})\\")
+NIXUSER_RE = re.compile(rb"/(?:home|Users)/([A-Za-z0-9._\-]{1,32})/")
+UNC_RE = re.compile(rb"(?<![\\\w])\\\\[A-Za-z0-9.\-]{2,63}\\[A-Za-z0-9$._\-]{1,80}")
+ONION_RE = re.compile(rb"\b(?:[a-z2-7]{56}|[a-z2-7]{16})\.onion\b")
+BENIGN_HOSTS = ("w3.org", "openxmlformats.org", "schemas.microsoft.com", "purl.org", "ns.adobe.com", "xml.org",
+                "xmlsoap.org", "iptc.org", "aiim.org", "npes.org", "color.org", "oasis-open.org", "openoffice.org",
+                "digicert.com", "verisign.com", "globalsign.com", "sectigo.com", "usertrust.com", "symantec.com",
+                "symcb.com", "symcd.com", "thawte.com", "comodoca.com", "letsencrypt.org", "openstreetmap.org",
+                "gnu.org", "apache.org", "mozilla.org", "relaxng.org", "dublincore.org", "freedesktop.org",
+                "sourceforge.net", "ghostscript.com", "useplus.org", "cipa.jp", "pdfa.org", "xfa.org", "example.com")
+ABUSED_HOSTS = ("bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly", "rb.gy", "ow.ly", "pastebin.com",
+                "paste.ee", "hastebin.com", "ghostbin.com", "rentry.co", "transfer.sh", "anonfiles.com", "file.io",
+                "gofile.io", "catbox.moe", "mega.nz", "temp.sh", "0x0.st", "ngrok.io", "ngrok-free.app", "ngrok.app",
+                "trycloudflare.com", "duckdns.org", "no-ip.com", "ddns.net", "hopto.org", "serveo.net", "portmap.io",
+                "localhost.run", "api.telegram.org", "discord.com", "discordapp.com", "cdn.discordapp.com",
+                "webhook.site", "requestbin.com", "interact.sh", "oast.fun", "burpcollaborator.net", "ipfs.io")
+EXEC_URL = re.compile(r"(?i)\.(exe|dll|scr|ps1|hta|bat|cmd|vbs|js|jar|msi|sh|elf|bin|iso|img|lnk|zip|7z|rar)(\?|$)")
+STRINGS_RE = re.compile(rb"[\x20-\x7e\t]{5,}")
+EMAIL_TLDS = set("com org net edu gov mil int io ro md de fr uk ru cn info biz eu us ca au nl it es pl ch se no fi "
+                 "dk be at cz sk hu bg gr tr ua jp kr in br mx ar za me co tv cc xyz top site online app dev ai "
+                 "tech club pro local lan corp".split())
+SKIP_USERS = {"public", "default", "all users", "default user", "shared", "user", "username", "runner", "builder"}
+
+
+def host_in(host, table):
+    return any(host == h or host.endswith("." + h) for h in table)
+
+
+def scan_content(rep, blobs, opts):
+    doc_like = rep.type_code in ("PDF", "OOXML", "ODF", "OLE", "RTF", "LNK", "HTML", "SVG", "SCRIPT", "TEXT", "XML")
+    for sev, desc, rx in PATTERNS:
+        hits = [m.group(0) for b in blobs for m in rx.finditer(b)]
+        if hits:
+            rep.flag(sev, "strings", f"{desc} ({len(hits)}x), e.g.: {btext(hits[0], 120)}")
+
+    urls, ips, emails, users, uncs, onions = (collections.OrderedDict() for _ in range(6))
+    for b in blobs:
+        for m in URL_RE.finditer(b):
+            urls.setdefault(m.group(0).rstrip(b".,;:!?')]").decode("ascii", "replace"))
+        for m in IP_RE.finditer(b):
+            ips.setdefault(m.group(0).decode())
+        for m in EMAIL_RE.finditer(b):
+            e = m.group(0).decode()
+            if e.rsplit(".", 1)[-1].lower() in EMAIL_TLDS and e.index("@") >= 2:
+                emails.setdefault(e)
+        for rx in (WINUSER_RE, NIXUSER_RE):
+            for m in rx.finditer(b):
+                u = m.group(1).decode("utf-8", "replace")
+                if u.lower() not in SKIP_USERS and not u.startswith((".", "$", "%", "<", "{")):
+                    users.setdefault(u)
+        for m in UNC_RE.finditer(b):
+            uncs.setdefault(m.group(0).decode("ascii", "replace"))
+        for m in ONION_RE.finditer(b):
+            onions.setdefault(m.group(0).decode())
+
+    shown, benign = [], 0
+    ip_urls, abused, execs, creds, local = [], [], [], [], []
+    for u in urls:
+        try:
+            sp = urlsplit(u)
+            host = (sp.hostname or "").lower()
+        except ValueError:
+            continue
+        if sp.scheme.lower() in ("file", "smb"):
+            local.append(u)
+        elif not host or host_in(host, BENIGN_HOSTS):
+            benign += 1
+            if not opts.all:
+                continue
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_loopback:
+                ip_urls.append(u)
+        except ValueError:
+            if host_in(host, ABUSED_HOSTS):
+                abused.append(u)
+        if EXEC_URL.search(sp.path) and sp.scheme.lower() != "file" and not host_in(host, BENIGN_HOSTS):
+            execs.append(u)
+        if sp.username:
+            creds.append(u)
+        shown.append(u)
+    if ip_urls:
+        rep.flag(MEDIUM, "network", f"URL(s) pointing to a raw IP address ({len(ip_urls)}): " + ", ".join(ip_urls[:3]))
+    if abused:
+        rep.flag(MEDIUM, "network", f"URL(s) to commonly abused services - shorteners, paste/file drops, tunnels, webhooks ({len(abused)}): " + ", ".join(abused[:3]))
+    if execs:
+        rep.flag(MEDIUM, "network", f"URL(s) that download executable/archive content ({len(execs)}): " + ", ".join(execs[:3]))
+    if creds:
+        rep.flag(MEDIUM, "network", "URL with embedded credentials or misleading user@host form: " + ", ".join(creds[:2]))
+    if local and doc_like:
+        rep.flag(MEDIUM, "network", "file:// or smb:// reference (can leak Windows credentials when opened): " + ", ".join(local[:2]))
+    if onions:
+        rep.flag(HIGH, "network", "Tor hidden-service address(es): " + ", ".join(list(onions)[:3]))
+
+    pub, priv = [], []
+    for s in ips:
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError:
+            continue
+        if ip.is_unspecified or ip.is_multicast or ip.is_reserved or s.startswith("0.") or s.endswith(".0.0.0"):
+            continue
+        (pub if ip.is_global else priv).append(s)
+    if pub and doc_like:
+        rep.flag(LOW, "network", f"public IP address(es) in content ({len(pub)}): " + ", ".join(pub[:5]))
+    if uncs:
+        rep.flag(MEDIUM if doc_like else LOW, "network", "UNC network path(s): " + ", ".join(list(uncs)[:3]))
+    if users:
+        rep.flag(LOW, "attribution", "local user name(s) leaked through embedded paths: " + ", ".join(list(users)[:6]))
+
+    def put(key, values):
+        if values:
+            rep.iocs[key] = [clean(v) for v in values]
+    put("urls", shown)
+    put("public_ips", pub)
+    put("private_ips", priv)
+    put("emails", list(emails))
+    put("usernames", list(users))
+    put("unc_paths", list(uncs))
+    put("onion_addresses", list(onions))
+    if benign and not opts.all:
+        rep.iocs["note"] = [f"{benign} URL(s) to well-known schema/certificate/vendor hosts hidden (use --all)"]
+
+
+def check_embedded(rep, data):
+    code = rep.type_code
+    stub = b"This program cannot be run in " + b"DOS mode"
+    n = data.count(stub) + data.count(b"This program must be run under " + b"Win32")
+    if code in ("PE", "MZ"):
+        if n > 1:
+            rep.flag(MEDIUM, "embedded", f"{n - 1} additional Windows executable(s) embedded inside this one (dropper pattern)")
+    elif n and code in ("ISO", "TAR", "OLE", "DATA", "SQLITE"):
+        rep.flag(MEDIUM, "embedded", f"{n} Windows executable(s) stored inside this container")
+    elif n:
+        rep.flag(HIGH, "embedded", f"{n} Windows executable(s) embedded in a {rep.type_desc}")
+    if code not in ("ELF", "TAR", "ISO", "DATA") and data.find(b"\x7fELF\x01\x01\x01", 1) > 0 or \
+            code not in ("ELF", "TAR", "ISO", "DATA") and data.find(b"\x7fELF\x02\x01\x01", 1) > 0:
+        rep.flag(MEDIUM, "embedded", "ELF executable header found inside the file")
+    if rep.complete and code not in ("ZIP", "OOXML", "ODF", "JAR", "APK", "ISO", "TAR", "DATA", "OLE") \
+            and data.rfind(b"PK\x05\x06", max(0, len(data) - 66000)) > 0 and b"PK\x03\x04" in data:
+        rep.flag(LOW if code in ("PE", "MZ") else MEDIUM, "embedded",
+                 "a ZIP archive is appended to this file (polyglot / self-extractor)")
+
+
+def check_dates(rep, st, now):
+    limit = dt.datetime.fromtimestamp(now, UTC).replace(tzinfo=None) + dt.timedelta(days=2)
+    mtime = dt.datetime.fromtimestamp(min(max(st.st_mtime, 0), 4102444800), UTC).replace(tzinfo=None)
+    for label, d, modification in rep.dates:
+        if d > limit:
+            rep.flag(MEDIUM, "timestamps", f"{label} is in the future ({d:%Y-%m-%d %H:%M:%S}): forged or wrong clock")
+        elif d.year < 1985:
+            rep.flag(LOW, "timestamps", f"{label} is implausibly old ({d:%Y-%m-%d}): zeroed or forged")
+        elif modification and d > mtime + dt.timedelta(days=2) and st.st_mtime > 631152000:
+            rep.flag(LOW, "timestamps",
+                     f"{label} ({d:%Y-%m-%d %H:%M}) is later than the filesystem modification time ({mtime:%Y-%m-%d %H:%M}): file time was set back")
+
+
+# --------------------------------------------------------------------------
+# driver
+# --------------------------------------------------------------------------
+def analyze(path, opts):
+    rep = Report(path)
+    now = dt.datetime.now(UTC).timestamp()
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a regular file")
+    name = os.path.basename(os.path.abspath(path))
+    analyze_name(rep, name)
+    analyze_fs(rep, path, st, now)
+
+    md5, sha1, sha256 = hashlib.md5(), hashlib.sha1(), hashlib.sha256()
+    buf, cap = bytearray(), opts.max_mb << 20
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            for h in (md5, sha1, sha256):
+                h.update(chunk)
+            if len(buf) < cap:
+                buf += chunk[: cap - len(buf)]
+    data = bytes(buf)
+    del buf
+    rep.complete = len(data) == st.st_size
+    rep.add("Hashes", "MD5", md5.hexdigest())
+    rep.add("Hashes", "SHA-1", sha1.hexdigest())
+    rep.add("Hashes", "SHA-256", sha256.hexdigest())
+    ent = entropy(data)
+    rep.add("Hashes", "Entropy", f"{ent:.3f} bits/byte")
+    if not rep.complete:
+        rep.add("Hashes", "Note", f"content analysis limited to the first {opts.max_mb} MiB (hashes cover the whole file)")
+
+    rep.type_code, rep.type_desc = detect_type(data)
+    zf = refine_zip(path, rep) if rep.type_code == "ZIP" else None
+    check_extension(rep, name)
+    code = rep.type_code
+    if code == "EMPTY":
+        rep.flag(INFO, "type", "file is empty")
+        return rep
+    if st.st_mode & 0o111 and code in ("PDF", "JPEG", "PNG", "GIF", "OOXML", "ODF", "OLE", "RTF", "TEXT", "ZIP"):
+        rep.flag(LOW, "filesystem", f"execute permission set on a non-executable file type ({rep.type_desc})")
+    if code in ("ELF", "SCRIPT", "PE") and st.st_mode & 0o111 and \
+            os.path.abspath(path).startswith(("/tmp/", "/dev/shm/", "/var/tmp/")):
+        rep.flag(LOW, "filesystem", "executable located in a world-writable temp directory")
+    if code == "DATA" and ent > 7.5 and len(data) > 4096:
+        rep.flag(MEDIUM, "type", f"unrecognised format with very high entropy ({ent:.2f}): encrypted or packed payload")
+
+    handlers = {
+        "PDF": lambda: analyze_pdf(rep, data), "JPEG": lambda: analyze_jpeg(rep, data),
+        "PNG": lambda: analyze_png(rep, data), "TIFF": lambda: report_exif(rep, data, "TIFF metadata"),
+        "OLE": lambda: analyze_ole(rep, data), "RTF": lambda: analyze_rtf(rep, data),
+        "PE": lambda: analyze_pe(rep, data, name, now), "ELF": lambda: analyze_elf(rep, data),
+        "LNK": lambda: analyze_lnk(rep, data), "HTML": lambda: analyze_markup(rep, data),
+        "SVG": lambda: analyze_markup(rep, data),
+    }
+    try:
+        if zf is not None:
+            with zf:
+                analyze_zip(rep, zf)
+        elif code in handlers:
+            handlers[code]()
+    except PARSE_ERRORS + (zipfile.BadZipFile, RuntimeError):
+        if not rep.complete:
+            rep.flag(INFO, "parse", f"format metadata is partial: file is larger than the {opts.max_mb} MiB analysis window (raise --max-mb)")
+        else:
+            rep.flag(LOW, "parse", f"{rep.type_desc} structure is malformed: parsing stopped early (truncated or deliberately corrupted)")
+
+    wide = re.findall(rb"(?:[\x20-\x7e]\x00){5,}", data)
+    analyze_xmp(rep, [data] + rep.extra)
+    check_embedded(rep, data)
+    # pattern/indicator scans run over extracted printable strings, not raw bytes
+    texts = [b"\n".join(STRINGS_RE.findall(b)) for b in [data] + rep.extra]
+    if wide:
+        texts.append(b"\n".join(w[::2] for w in wide))
+    scan_content(rep, texts, opts)
+    check_dates(rep, st, now)
+    rep.extra = []
+    return rep
+
+
+COLORS = {HIGH: "\033[1;31m", MEDIUM: "\033[33m", LOW: "\033[36m", INFO: "\033[2m"}
+
+
+def render(rep, opts, color):
+    def c(code, s):
+        return f"{code}{s}\033[0m" if color else s
+    out = []
+    bar = "=" * 72
+    out += [bar, c("\033[1m", f" geybix {VERSION} - suspect metadata report"), bar,
+            f" File : {clean(rep.path)}", f" Type : {rep.type_desc}", ""]
+    if not opts.quiet:
+        for name, rows in rep.sections.items():
+            out.append(c("\033[1m", f"-- {name} " + "-" * max(1, 68 - len(name))))
+            width = max(len(k.strip()) for k, _ in rows)
+            for k, v in rows:
+                if isinstance(v, list):
+                    out.append(f"  {k.strip():<{width}} :")
+                    out += [f"      {item}" for item in v]
+                else:
+                    out.append(f"  {k.strip():<{width}} : {v}")
+            out.append("")
+        if rep.iocs:
+            out.append(c("\033[1m", "-- Indicators found in content " + "-" * 41))
+            for key, vals in rep.iocs.items():
+                if key == "note":
+                    continue
+                out.append(f"  {key.replace('_', ' ')} ({len(vals)}):")
+                lim = len(vals) if opts.all else 15
+                out += [f"      {v}" for v in vals[:lim]]
+                if len(vals) > lim:
+                    out.append(f"      ... {len(vals) - lim} more (use --all)")
+            for v in rep.iocs.get("note", []):
+                out.append(f"  ({v})")
+            out.append("")
+    out.append(c("\033[1m", "-- Suspicious findings " + "-" * 49))
+    findings = sorted(rep.findings, key=lambda f: SEV_ORDER[f["severity"]])
+    if not findings:
+        out.append("  none")
+    for f in findings:
+        tag = c(COLORS[f["severity"]], f"[{f['severity']}]".ljust(8))
+        out.append(f"  {tag} {f['category']}: {f['message']}")
+    counts = collections.Counter(f["severity"] for f in findings)
+    vcolor = COLORS[HIGH] if rep.score >= 60 else COLORS[MEDIUM] if rep.score >= 25 else COLORS[LOW] if rep.score >= 4 else "\033[32m"
+    out += ["", " Verdict : " + c(vcolor, rep.verdict) +
+            f"  (score {rep.score}/100; {counts[HIGH]} high, {counts[MEDIUM]} medium, {counts[LOW]} low, {counts[INFO]} info)",
+            " Static heuristics only - the file was not executed. Not a substitute for AV/sandbox analysis.", ""]
+    return "\n".join(out)
+
+
+BOX_UNICODE = dict(h="─", v="│", tl="┌", tm="┬", tr="┐", ml="├", mm="┼", mr="┤", bl="└", bm="┴", br="┘")
+BOX_ASCII = dict(h="-", v="|", tl="+", tm="+", tr="+", ml="+", mm="+", mr="+", bl="+", bm="+", br="+")
+
+
+def box_table(headers, rows, width, color, style=None, box=BOX_UNICODE):
+    """Draw a bordered table. A cell is a string or a list of lines.
+
+    style(row_index, col_index) may return an ANSI code for that cell.
+    Every column but the last keeps its natural width (capped); the last
+    column takes the remaining space and long values wrap inside it.
+    """
+    n = len(headers)
+    cells = [[c if isinstance(c, list) else [str(c)] for c in r] for r in rows]
+    nat = [max([len(headers[i])] + [len(line) for r in cells for line in r[i]]) for i in range(n)]
+    widths = [min(w, 34) for w in nat[:-1]]
+    room = width - sum(widths) - 3 * n - 1
+    widths.append(max(16, min(nat[-1], room)))
+
+    def wrap(lines, w):
+        out = []
+        for line in lines:
+            out += textwrap.wrap(line, w, break_long_words=True, break_on_hyphens=False,
+                                 drop_whitespace=True) or [""]
+        return out
+
+    def rule(left, mid, right):
+        return left + mid.join(box["h"] * (w + 2) for w in widths) + right
+
+    def line(parts, codes):
+        segs = []
+        for text, w, code in zip(parts, widths, codes):
+            pad = text.ljust(w)
+            segs.append(f"{code}{pad}\033[0m" if color and code else pad)
+        return box["v"] + " " + (" " + box["v"] + " ").join(segs) + " " + box["v"]
+
+    bold = "\033[1m"
+    out = [rule(box["tl"], box["tm"], box["tr"]), line(headers, [bold] * n),
+           rule(box["ml"], box["mm"], box["mr"])]
+    for ri, r in enumerate(cells):
+        wrapped = [wrap(c, w) for c, w in zip(r, widths)]
+        codes = [style(ri, ci) if style else None for ci in range(n)]
+        for k in range(max(len(c) for c in wrapped)):
+            out.append(line([c[k] if k < len(c) else "" for c in wrapped], codes))
+    out.append(rule(box["bl"], box["bm"], box["br"]))
+    return out
+
+
+def verdict_color(score):
+    return COLORS[HIGH] if score >= 60 else COLORS[MEDIUM] if score >= 25 else COLORS[LOW] if score >= 4 else "\033[32m"
+
+
+def render_table(rep, opts, color, width, box):
+    def title(t):
+        return f"\033[1m{t}\033[0m" if color else t
+
+    counts = collections.Counter(f["severity"] for f in rep.findings)
+    sha = next((v for k, v in rep.sections.get("Hashes", []) if k == "SHA-256"), "")
+    head = [["File", clean(rep.path)], ["Type", rep.type_desc], ["SHA-256", sha],
+            ["Verdict", f"{rep.verdict}  (score {rep.score}/100)"],
+            ["Findings", f"{counts[HIGH]} high, {counts[MEDIUM]} medium, {counts[LOW]} low, {counts[INFO]} info"]]
+    out = [title(f"geybix {VERSION} - suspect metadata report")]
+    out += box_table(["Field", "Value"], head, width, color, box=box,
+                     style=lambda r, c: verdict_color(rep.score) if r == 3 and c == 1 else None)
+    out.append("")
+    if not opts.quiet:
+        for name, rows in rep.sections.items():
+            out.append(title(name))
+            out += box_table(["Field", "Value"], [[k.strip(), v] for k, v in rows], width, color, box=box)
+            out.append("")
+        iocs = {k: v for k, v in rep.iocs.items() if k != "note"}
+        if iocs:
+            rows = []
+            for key, vals in iocs.items():
+                lim = len(vals) if opts.all else 15
+                shown = vals[:lim] + ([f"... {len(vals) - lim} more (use --all)"] if len(vals) > lim else [])
+                rows.append([f"{key.replace('_', ' ')} ({len(vals)})", shown])
+            out.append(title("Indicators found in content"))
+            out += box_table(["Indicator", "Values"], rows, width, color, box=box)
+            out += [f"({v})" for v in rep.iocs.get("note", [])]
+            out.append("")
+    findings = sorted(rep.findings, key=lambda f: SEV_ORDER[f["severity"]])
+    out.append(title("Suspicious findings"))
+    if findings:
+        out += box_table(["Severity", "Category", "Finding"],
+                         [[f["severity"], f["category"], f["message"]] for f in findings], width, color, box=box,
+                         style=lambda r, c: COLORS[findings[r]["severity"]] if c == 0 else None)
+    else:
+        out.append("none")
+    out += ["Static heuristics only - the file was not executed. Not a substitute for AV/sandbox analysis.", ""]
+    return "\n".join(out)
+
+
+def render_summary(reports, color, width, box):
+    rows = []
+    for r in reports:
+        n = collections.Counter(f["severity"] for f in r.findings)
+        rows.append([str(r.score), str(n[HIGH]), str(n[MEDIUM]), str(n[LOW]), r.verdict, clean(r.path)])
+    out = [f"\033[1mSummary ({len(reports)} files)\033[0m" if color else f"Summary ({len(reports)} files)"]
+    out += box_table(["Score", "High", "Med", "Low", "Verdict", "File"], rows, width, color, box=box,
+                     style=lambda ri, ci: verdict_color(reports[ri].score) if ci == 4 else None)
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="geybix",
+        description="Collect suspect metadata from a file: filesystem data, hashes, embedded document/image/"
+                    "executable metadata and network or identity indicators. Read-only; nothing is executed.",
+        epilog="Exit status: 0 = nothing above LOW, 1 = at least one MEDIUM/HIGH finding, 2 = error.")
+    ap.add_argument("paths", nargs="+", metavar="FILE", help="file(s) to inspect (directories with -r)")
+    ap.add_argument("-j", "--json", action="store_true", help="machine-readable JSON output")
+    ap.add_argument("-o", "--output", metavar="PATH", help="write the report to PATH instead of stdout")
+    ap.add_argument("-r", "--recursive", action="store_true", help="descend into directories")
+    ap.add_argument("-a", "--all", action="store_true", help="show every indicator, including well-known benign hosts")
+    ap.add_argument("-q", "--quiet", action="store_true", help="only print findings and verdict")
+    ap.add_argument("-t", "--table", action="store_true",
+                    help="draw the report as bordered tables (adds a summary table for several files)")
+    ap.add_argument("--ascii", action="store_true", help="use plain ASCII borders for --table")
+    ap.add_argument("--no-color", action="store_true", help="disable ANSI colours")
+    ap.add_argument("--max-mb", type=int, default=128, metavar="N",
+                    help="analyse at most the first N MiB of content (default 128; hashes always cover the whole file)")
+    ap.add_argument("-V", "--version", action="version", version=f"geybix {VERSION}")
+    opts = ap.parse_args(argv)
+    opts.max_mb = max(1, opts.max_mb)
+
+    files, status = [], 0
+    for p in opts.paths:
+        if os.path.isdir(p):
+            if not opts.recursive:
+                print(f"geybix: {p}: is a directory (use -r)", file=sys.stderr)
+                status = 2
+                continue
+            for root, _, fnames in os.walk(p):
+                files += [os.path.join(root, f) for f in sorted(fnames) if os.path.isfile(os.path.join(root, f))]
+        else:
+            files.append(p)
+
+    reports = []
+    for p in files:
+        try:
+            reports.append(analyze(p, opts))
+        except (OSError, ValueError) as exc:
+            print(f"geybix: {p}: {getattr(exc, 'strerror', None) or exc}", file=sys.stderr)
+            status = 2
+    if not reports:
+        return 2
+
+    color = not (opts.no_color or opts.json or opts.output or os.environ.get("NO_COLOR")) and sys.stdout.isatty()
+    if opts.json:
+        payload = [r.to_dict() for r in reports]
+        text = json.dumps(payload[0] if len(payload) == 1 else payload, indent=2, ensure_ascii=False) + "\n"
+    else:
+        if opts.table:
+            # terminal width (or $COLUMNS); 120 when writing to a file or a pipe
+            width = 120 if opts.output else max(60, shutil.get_terminal_size((120, 24)).columns)
+            enc = (sys.stdout.encoding or "").lower()
+            box = BOX_ASCII if opts.ascii or not (opts.output or enc.startswith("utf")) else BOX_UNICODE
+            text = "\n".join(render_table(r, opts, color, width, box) for r in reports)
+            if len(reports) > 1:
+                text += "\n" + render_summary(reports, color, width, box)
+        else:
+            text = "\n".join(render(r, opts, color) for r in reports)
+    if opts.output:
+        with open(opts.output, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+    if status == 0 and any(f["severity"] in (HIGH, MEDIUM) for r in reports for f in r.findings):
+        status = 1
+    return status
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)

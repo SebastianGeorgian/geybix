@@ -1,0 +1,5 @@
+# local scratch reports (contain local paths)
+/1
+/12
+__pycache__/
+*.json
